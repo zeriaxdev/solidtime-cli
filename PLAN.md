@@ -1,151 +1,147 @@
-# solidtime-cli
+# solidtime-cli: developer notes
 
-A Go CLI for solidtime: report tracked hours and billable totals, and drive the running timer,
-without opening the web app.
+What the CLI is for, how it is laid out, and the solidtime API behavior it depends on. The API notes
+were verified against `solidtime-io/solidtime@main` source (`routes/api.php`, controllers, form
+requests, resources), not the published `openapi.json`, which is stale. Re-verify there before
+relying on anything new.
 
-Binary name: `solidtime`.
+## Scope
 
-## Why Go
+Make the common solidtime workflow fast from a terminal, and give scripts and agents a stable
+non-interactive interface: timer, past entries, entry listing/editing/deleting, reports, setup.
+Not a replacement for the web app's administration: members, invitations, importers and
+project/client/task CRUD stay out. Add a command only after wanting it twice.
 
-Single static binary, brew-tappable, no runtime dependency. The existing Python script at
-`~/.local/bin/solidtime-hours` is the reference implementation and stays until M1 reaches parity,
-then gets deleted.
-
-## API notes (verified against solidtime-io/solidtime@main)
-
-These cost real time to rediscover, so they are written down.
-
-- Base URL: `https://app.solidtime.io/api`. Auth: `Authorization: Bearer <token>` (JWT).
-- **Routes use `/v1/organizations/{org}/...` — plural.** The published `openapi.json` in the repo
-  root says `organization` (singular) and only documents 4 endpoints. It is stale. `routes/api.php`
-  is the source of truth.
-- **`/time-entries/aggregate` never returns names or colors.** The controller calls
-  `getAggregatedTimeEntries()`, not `getAggregatedTimeEntriesWithDescriptions()`, so `description`
-  and `color` are always `null`. Group keys are UUIDs. The web app resolves them client-side from
-  its own project store, and so must we: fetch `/projects`, `/clients`, `/tasks`, `/tags` once and
-  build an id → {name, color} map.
-- `aggregate` params: `group`, `sub_group` (both from `day|week|month|year|user|project|task|client|
-  billable|description|tag|type`), `start`/`end` (strict `Y-m-d\TH:i:s\Z`), `billable=true|false`,
-  `project_ids[]`, `client_ids[]`, `tag_ids[]`, `task_ids[]`, `member_id`, `rounding_type`,
-  `rounding_minutes`, `fill_gaps_in_time_groups`.
-- `aggregate` response: `{data: {seconds, cost, grouped_type, grouped_data: [{key, seconds, cost,
-  grouped_type, grouped_data}]}}`. `cost` is **integer cents** in the org currency, and is `null`
-  when the caller may not see billable rates (Employee role + `employees_can_see_billable_rates`
-  off).
-- Org id discovery: `GET /v1/users/me/memberships`.
-- Rounding is premium-gated server-side; the params are silently ignored otherwise.
+Deliberately deferred: batch import (JSONL), `tags`/`clients`/`tasks` list commands (names resolve
+inside the commands that take them), `default_project`/`default_billable`/`default_tags`, a
+`work_gap_minutes` setting (no clear behavior yet), auto-detecting the project from the directory,
+git integration, daemons, a TUI, offline sync.
 
 ## Layout
 
-Flat, single `package main`. Split into packages when a file crosses ~300 lines, not before.
+Flat `package main`, one file per responsibility, tests beside the code they test.
 
 ```
-~/src/solidtime-cli/
-  main.go        cobra root, global flags, config load
-  config.go      TOML config + env override + resolve order
-  client.go      HTTP client, auth, error unwrapping
-  types.go       API response structs
-  report.go      report command: aggregate + name resolution
-  timer.go       start / stop / status
-  render.go      table (text/tabwriter), ANSI color, --json, --csv
-  main_test.go   table tests + httptest fake server
+main.go       root command, global flags, version, orgs, projects
+errors.go     exit codes and the JSON error shape
+session.go    config + client + org for a command; cached lookups; name/id resolution
+client.go     HTTP, error decoding, pagination, rate-limit retry, endpoints
+types.go      API response structs
+config.go     config file, profiles, env vars, precedence, timezone
+configcmd.go  config init/path/get/set/list, comment-preserving edits
+timeparse.go  RFC3339 / local time parsing, DST checks, ranges
+entry.go      the public JSON shape of an entry, human entry table
+timer.go      start, stop, toggle, status
+entries.go    entries, and the filters edit/delete share
+add.go        add
+edit.go       edit
+delete.go     delete
+bulk.go       preview/confirm/apply for bulk edit and delete
+report.go     report: aggregate + name resolution
+render.go     report output formats
+invoice.go    invoice, picker.go its prompts
+snapshot.go   one JSON document for menu bar apps
+doctor.go     doctor
 ```
 
-### Dependencies
+Dependencies: `spf13/cobra`, `BurntSushi/toml`, `golang.org/x/term` (hidden token prompt, picker).
+Everything else is stdlib.
 
-- `spf13/cobra` — subcommands, flags, shell completion. Justified by 6+ commands; stdlib `flag`
-  gets unpleasant past two.
-- `BurntSushi/toml` — Go has no stdlib TOML. If this feels like too much for one config file,
-  switch to JSON with `encoding/json` and drop the dep. TOML wins only because the file is
-  hand-edited and takes comments.
+## Public interface
 
-Everything else is stdlib: `net/http`, `text/tabwriter`, `encoding/csv`, `time`.
-Colors are raw ANSI truecolor escapes from the project's hex — no lipgloss.
+Commands, flags, config keys, environment variables, exit codes and `--json` output are the public
+API. Before 1.0 they may change in a minor release, called out in `CHANGELOG.md`; after 1.0, only in a
+major one. Table output is not part of it.
 
-## Config
+- Exit codes: 0 ok, 1 failure, 2 usage, 3 not found / nothing matched. Mapped in `errors.go` only.
+- `--json`: stdout carries only JSON; errors go to stderr as `{"error": {code, message, status?, details?}}`.
+- Timestamps in JSON are RFC3339 UTC as solidtime returns them; absent values are `null`.
+- `edit`/`delete` changes are `--set-*`; plain flags are always filters.
 
-`~/.config/solidtime/config.toml`, created by `solidtime config init` with mode `0600`.
+## API notes
 
-```toml
-default_org = "00000000-0000-0000-0000-000000000000"
-api_url     = "https://app.solidtime.io/api"   # optional, for self-hosted
-token       = "..."
-currency    = "EUR"                             # display only
+### General
 
-[rates]                       # optional flat-rate overrides when solidtime has no rate set
-default = 95.0
-website = 120.0
+- Base URL `https://app.solidtime.io/api`; self-hosted instances serve the same routes under their
+  own `/api`. Auth: `Authorization: Bearer <token>`.
+- **Routes are `/v1/organizations/{org}/...`, plural.** The committed `openapi.json` says
+  `organization` and documents four endpoints.
+- Payloads are wrapped in `{"data": ...}`, except bulk endpoints and exports.
+- Timestamps in and out are `Y-m-d\TH:i:s\Z`: UTC, whole seconds, literal `Z`. Anything else is a
+  422.
+- Errors: Laravel validation is **422** `{message, errors: {field: [messages]}}`. solidtime's own
+  `ApiException`s are **400** `{error: true, key, message}`, e.g. key `overlapping_time_entry`.
+  Authorization failures are 403, unknown ids 404.
+- Rate limit: 200 requests a minute per user by default (`API_RATE_LIMIT_AUTH_PER_MINUTE`, so
+  self-hosted instances may differ). 429 carries `Retry-After`.
+- There is no endpoint exposing the server version.
 
-[rounding]                    # optional, premium-gated server-side
-type    = "nearest"
-minutes = 15
-```
+### Pagination
 
-Resolution order, highest first: command-line flag → env var (`SOLIDTIME_API_TOKEN`,
-`SOLIDTIME_ORGANIZATION_ID`, `SOLIDTIME_API_URL`) → config file → default. Env stays supported so
-CI and one-off shells keep working.
+- **Projects, clients, tasks, tags and members are Laravel-paginated at 15 per page** (env
+  `PAGINATION_PER_PAGE_DEFAULT`) and ignore `limit`. Follow `?page=N` until `meta.last_page`.
+- Projects and clients default to `archived=false`; pass `archived=all` to resolve names of entries
+  on archived projects. Tasks filter by `project_id` and `done`.
+- `GET /time-entries` pages by `limit` (default 100, max 500) and `offset`, ordered by start
+  descending then id, with `meta.total`. Do not use `only_full_dates`: it trims the last date of a
+  full page.
 
-Config file is refused if it is group/world-readable, with a message telling you to chmod it.
+### Members and permissions
 
-## Commands
+- `GET /v1/users/me/memberships` returns `{id, organization: {id, name, currency}, role}`. **`id` is
+  your member id** in that organization; time entries belong to members, not users.
+- `GET /members` needs `members:view`, which the Employee role lacks. Do not use it to find your own
+  member id.
+- Employees have `time-entries:view:own` but not `:view:all`. `GET /time-entries`, `/aggregate` and
+  `/aggregate/export` without `member_id` (or with someone else's) are refused for them. Owners,
+  admins and managers have `:view:all`.
+- `cost` in aggregates is integer cents and `null` when the role may not see billable rates (Employee
+  with `employees_can_see_billable_rates` off).
+- `GET /v1/users/me` includes the user's `timezone`.
 
-```
-solidtime report [flags]              # default command when none given
-  --from / --to YYYY-MM-DD
-  --last-month | --this-week | --last-week | --today
-  --group project|client|task|user|tag|description|day|week|month
-  --sub-group <same set>              # two-level nesting, indented output
-  --project SUBSTR                    # client-side filter on resolved name
-  --billable                          # billable time only
-  --rate FLOAT                        # flat hourly override, beats config rates
-  --round 15                          # nearest-N-minute rounding
-  --json | --csv                      # machine-readable; --csv uses the server export endpoint
-  --no-color
+### Time entries
 
-solidtime start [description] [--project NAME] [--task NAME] [--billable]
-solidtime stop
-solidtime status [--short]            # --short is one line for a prompt/statusline
-solidtime projects [--archived]       # id, colored dot, name, client, rate
-solidtime share [report flags]        # POST /reports, prints the public URL
-solidtime orgs                        # list memberships + ids
-solidtime config init | config path
-solidtime completion bash|zsh|fish
-```
+- **List** `GET /time-entries`: filters `member_id`, `member_ids[]`, `project_ids[]`, `client_ids[]`,
+  `tag_ids[]`, `task_ids[]`, `billable=true|false`, `active`, `type`. `start` and `end` **both filter
+  on the entry's start**: `start >= start` and `start < end`. An entry that began before the range
+  but runs into it is not returned.
+- **There is no `GET /time-entries/{id}`.** Reading one entry back means listing.
+- **Create** `POST /time-entries`: `member_id` and `billable` are required (billable is not derived
+  from the project; the web app copies the project's `is_billable`). `task_id` requires `project_id`.
+  A second running entry (no `end`) is refused (`time_entry_still_running`).
+- **Overlap** is only checked when the organization has `prevent_overlapping_time_entries` on, and
+  only against the same member's finished entries. The server otherwise accepts overlaps.
+- **Update** `PUT /time-entries/{id}`: partial, only keys present change. Changing `project_id` does
+  not clear an old `task_id` from another project, so the CLI sends `task_id: null` with it. An entry
+  that has an end cannot be restarted by setting `end: null`.
+- **Bulk update** `PATCH /time-entries` `{ids, changes}`: `changes` may hold `member_id`,
+  `project_id`, `task_id`, `billable`, `type`, `description`, `tags`, **but not `start` or `end`**.
+  Moving to a different project without a task clears the task. Answers **200** with
+  `{success: [ids], error: [ids]}`; ids that are unknown, someone else's or invalid land in
+  `error` without a reason. Entries are saved one by one: **not transactional.**
+- **Delete** `DELETE /time-entries/{id}` answers 204. **Bulk delete** `DELETE /time-entries` takes
+  `ids[]` **in the query string** and answers like bulk update.
+- Entries have `type` `work` or `break`. Breaks cannot be billable or have a project, task or tags,
+  and only exist when the organization has `breaks_enabled`.
 
-Default with no args is `report` over the current month, matching today's behavior.
+### Aggregates and exports
 
-## Milestones
-
-Each is a small, independently shippable commit series. Conventional commits.
-
-- **M0 — scaffold.** `go mod init`, cobra root, config load + `config init`, `client.go` with auth
-  and error unwrapping, `solidtime orgs`. Done when `solidtime orgs` prints your membership.
-- **M1 — report parity + the gap.** `aggregate` call, name resolution from `/projects`, colored
-  dots, tabwriter table, billable cost from cents, `--from/--to/--last-month/--billable/--rate`.
-  Done when output matches `solidtime-hours` but shows real project names. **Delete the Python
-  script here.**
-- **M2 — grouping and machine output.** `--group`, `--sub-group` with indented nesting, `--json`,
-  `--csv` via the server export endpoint.
-- **M3 — invoice shape.** Config `[rates]` per-project overrides, `[rounding]`, currency symbol,
-  subtotals per group, markdown table output.
-- **M4 — timer.** `start`, `stop`, `status`, `--short`. Needs `POST /time-entries` and
-  `/users/me/time-entries/active`.
-- **M5 — distribution.** Shell completions, `goreleaser`, homebrew tap, README.
+- `/time-entries/aggregate` **never returns names or colors.** The controller calls
+  `getAggregatedTimeEntries()`, not `...WithDescriptions()`, so group keys are bare UUIDs that the
+  client resolves from `/projects`, `/clients`, `/tasks`, `/tags`.
+- Params: `group`, `sub_group` (`day|week|month|year|user|project|task|client|billable|description|
+  tag|type`), `start`/`end`, `billable`, `member_id`, `project_ids[]`, `client_ids[]`, `tag_ids[]`,
+  `task_ids[]`, `rounding_type` (`up|down|nearest`), `rounding_minutes`. Rounding is premium-gated
+  and silently ignored otherwise.
+- `/time-entries/aggregate/export` needs `group`, `sub_group`, `history_group` and `format`
+  (`pdf|xlsx|ods|csv`) and answers `{download_url}`, a pre-signed URL valid five minutes. PDF needs a
+  paid plan, and on self-hosted instances a Gotenberg renderer.
+- The active timer is `GET /v1/users/me/time-entries/active`, which answers **404, not null**, when
+  nothing runs.
 
 ## Testing
 
-One `main_test.go`. Table tests for the logic that can silently produce a wrong invoice:
-
-- date range math (`--last-month` across a year boundary, month lengths, DST-free UTC formatting)
-- cents → currency, flat-rate override precedence, `cost: null` handling
-- name resolution including unknown/`null` keys → `(no project)`
-- filtered totals recomputed from rows, never taken from the unfiltered API total
-- config resolution order (flag > env > file)
-
-Plus an `httptest.Server` returning one recorded `aggregate` payload, so the client, resolution and
-render path run end to end. No mocking framework, no fixtures directory beyond one JSON file.
-
-## Deliberately out of scope
-
-Member management, invitations, importers, project/client CRUD. That is web-app work. Add a command
-only after wanting it twice.
+`go test ./...` runs everything against `httptest` fakes; nothing touches a real instance. Tests sit
+beside the file they cover. `main_test.go` holds `fakeSolidtime` and `runCLI`, which run the real
+command tree in-process and capture stdout, stderr and the exit code: prefer those for behavior that
+is part of the public interface.
