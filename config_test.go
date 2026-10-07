@@ -84,12 +84,6 @@ func TestConfigPrecedence(t *testing.T) {
 	})
 }
 
-// time_Local avoids importing time just for one comparison.
-func time_Local() any {
-	cfg, _, _ := resolveConfig(fileConfig{}, envFrom(nil), configOptions{})
-	return cfg.Location
-}
-
 func TestUnknownProfileListsTheDefinedOnes(t *testing.T) {
 	_, _, err := resolveConfig(decodeConfig(t, precedenceConfig), envFrom(nil), configOptions{profile: "client"})
 	if exit, _ := classify(err); exit != exitUsage || !strings.Contains(err.Error(), "available: work") {
