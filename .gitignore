@@ -2,3 +2,5 @@
 /solidtime-cli
 /solidtime.exe
 dist/
+# editor/agent plugin caches
+.impeccable/

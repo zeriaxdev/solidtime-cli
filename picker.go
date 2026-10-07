@@ -16,9 +16,13 @@ type choice struct {
 	Value string
 }
 
-// interactive reports whether we can draw a picker: both ends must be a terminal,
-// or the command is being scripted and should use flags instead.
+// interactive reports whether prompting is allowed: both ends must be a
+// terminal, and nothing may say the caller is a script — --json, --no-input or a
+// CI environment variable all rule prompts out.
 func interactive() bool {
+	if globals.json || globals.noInput || os.Getenv("CI") != "" {
+		return false
+	}
 	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
 }
 

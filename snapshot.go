@@ -2,9 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"net/url"
 	"os"
-	"strconv"
 	"sync"
 	"time"
 
@@ -44,7 +42,7 @@ func newSnapshotCmd() *cobra.Command {
 			"credentials, and the API calls issued concurrently.",
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			s, err := newSession()
+			s, err := newSession("")
 			if err != nil {
 				return err
 			}
@@ -113,14 +111,19 @@ func collectSnapshot(s *session) Snapshot {
 		running <- entry
 	}()
 
-	now := time.Now()
-	today := now.Format(time.DateOnly)
-	weekStart := now.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7)).Format(time.DateOnly)
+	// Resolve your membership before fanning out, so the goroutines share the
+	// cached result instead of racing to fill it.
+	if _, err := s.myMembership(); err != nil {
+		fail(err)
+	}
+
+	now := time.Now().In(s.cfg.Location)
+	weekStart := now.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7))
 
 	wait.Add(1)
 	go func() {
 		defer wait.Done()
-		totals, err := periodTotals(s, today, today)
+		totals, err := periodTotals(s, now, now)
 		if err != nil {
 			fail(err)
 			return
@@ -133,7 +136,7 @@ func collectSnapshot(s *session) Snapshot {
 	wait.Add(1)
 	go func() {
 		defer wait.Done()
-		totals, err := periodTotals(s, weekStart, today)
+		totals, err := periodTotals(s, weekStart, now)
 		if err != nil {
 			fail(err)
 			return
@@ -164,14 +167,11 @@ func collectSnapshot(s *session) Snapshot {
 	return snapshot
 }
 
-func periodTotals(s *session, from, to string) (SnapshotTotals, error) {
-	params := url.Values{
-		"start": {from + "T00:00:00Z"},
-		"end":   {to + "T23:59:59Z"},
-	}
-	if s.cfg.Rounding.Minutes > 0 && s.cfg.Rounding.Type != "" {
-		params.Set("rounding_type", s.cfg.Rounding.Type)
-		params.Set("rounding_minutes", strconv.Itoa(s.cfg.Rounding.Minutes))
+func periodTotals(s *session, from, to time.Time) (SnapshotTotals, error) {
+	params := aggregateParams(reportFlags{}, from, to, s.cfg.Rounding, s.cfg.Location)
+	params.Del("group")
+	if err := s.scopeAggregate(params); err != nil {
+		return SnapshotTotals{}, err
 	}
 
 	aggregate, err := s.client.aggregate(s.org, params)
@@ -183,31 +183,4 @@ func periodTotals(s *session, from, to string) (SnapshotTotals, error) {
 		totals.Amount = float64(*aggregate.Cost) / 100
 	}
 	return totals, nil
-}
-
-// buildStatus mirrors writeStatusJSON but takes an already-fetched project list.
-func buildStatus(entry *TimeEntry, projects []Project) StatusJSON {
-	if entry == nil {
-		return StatusJSON{}
-	}
-
-	status := StatusJSON{
-		Running:  true,
-		ID:       entry.ID,
-		Billable: entry.Billable,
-		Start:    entry.Start,
-		Seconds:  int(elapsed(*entry, time.Now()).Seconds()),
-	}
-	if entry.Description != nil {
-		status.Description = *entry.Description
-	}
-	if entry.ProjectID != nil {
-		status.ProjectID = *entry.ProjectID
-		for _, project := range projects {
-			if project.ID == *entry.ProjectID {
-				status.Project, status.Color = project.Name, project.Color
-			}
-		}
-	}
-	return status
 }

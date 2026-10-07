@@ -39,8 +39,8 @@ func colorDot(hex string, enabled bool) string {
 	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm●\x1b[0m ", r, g, b)
 }
 
-func useColor(noColor bool) bool {
-	if noColor || os.Getenv("NO_COLOR") != "" {
+func useColor() bool {
+	if globals.noColor || os.Getenv("NO_COLOR") != "" {
 		return false
 	}
 	info, err := os.Stdout.Stat()

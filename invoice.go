@@ -64,10 +64,14 @@ func newInvoiceCmd() *cobra.Command {
 		Short: "Build an invoice from tracked time",
 		Long: "Build an invoice from tracked time.\n\n" +
 			"Run without flags in a terminal for a guided picker. Pass any of --period,\n" +
-			"--from/--to or --client to skip it and run non-interactively.\n\n" +
+			"--from/--to or --client, or --no-input, to skip it. The picker never opens\n" +
+			"when stdin or stdout is not a terminal, with --json, or when CI is set.\n\n" +
 			"pdf, xlsx and ods are rendered by solidtime itself and downloaded; pdf needs\n" +
 			"a paid plan. markdown, html and csv are rendered locally from your time\n" +
 			"entries and the rates in your config, so they work on any plan.",
+		Example: `  solidtime invoice --period last-month
+  solidtime invoice --from 2026-01-01 --to 2026-01-31 --format html -o invoice.html
+  solidtime invoice --period last-month --format markdown -o -`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runInvoice(cmd, flags)
@@ -158,7 +162,7 @@ func runInvoice(cmd *cobra.Command, flags invoiceFlags) error {
 		!cmd.Flags().Changed("client") &&
 		!cmd.Flags().Changed("project")
 
-	s, err := newSession()
+	s, err := newSession("")
 	if err != nil {
 		return err
 	}
@@ -206,7 +210,10 @@ func runInvoice(cmd *cobra.Command, flags invoiceFlags) error {
 		rate:     flags.rate,
 		round:    flags.round,
 	}
-	params := aggregateParams(report, start, end, s.cfg.Rounding)
+	params := aggregateParams(report, start, end, s.cfg.Rounding, s.cfg.Location)
+	if err := s.scopeAggregate(params); err != nil {
+		return err
+	}
 	if flags.client != "" {
 		params.Add("client_ids[]", flags.client)
 	}

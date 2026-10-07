@@ -11,8 +11,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const apiTimeFormat = "2006-01-02T15:04:05Z"
-
 var groupTypes = []string{
 	"project", "client", "task", "user", "tag", "description",
 	"day", "week", "month", "year", "billable",
@@ -34,7 +32,7 @@ type reportFlags struct {
 	round     int
 	format    string
 	total     bool
-	noColor   bool
+	timezone  string
 }
 
 // resolveRange turns the date flags into an inclusive [start, end] day range.
@@ -87,11 +85,15 @@ func resolveRange(f reportFlags, now time.Time) (time.Time, time.Time, error) {
 	}
 }
 
-func aggregateParams(f reportFlags, start, end time.Time, rounding Rounding) url.Values {
+// aggregateParams builds the query for an inclusive day range. Day boundaries
+// are midnight in loc, so "today" means your today, not UTC's.
+func aggregateParams(f reportFlags, start, end time.Time, rounding Rounding, loc *time.Location) url.Values {
+	from := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, loc)
+	until := time.Date(end.Year(), end.Month(), end.Day()+1, 0, 0, 0, 0, loc).Add(-time.Second)
 	params := url.Values{
 		"group": {f.group},
-		"start": {start.Format(apiTimeFormat)},
-		"end":   {end.Add(24*time.Hour - time.Second).Format(apiTimeFormat)},
+		"start": {from.UTC().Format(apiTimeFormat)},
+		"end":   {until.UTC().Format(apiTimeFormat)},
 	}
 	if f.subGroup != "" {
 		params.Set("sub_group", f.subGroup)
@@ -233,7 +235,13 @@ func newReportCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "report",
 		Short: "Show tracked hours and billable totals for a date range",
-		Args:  cobra.NoArgs,
+		Long: "Show tracked hours and billable totals for a date range, today by default.\n\n" +
+			"Owners, admins and managers see the whole organization's time; employees see\n" +
+			"their own, which is all solidtime lets them read.",
+		Example: `  solidtime report --last-month --billable
+  solidtime report --this-week --group day
+  solidtime report --from 2026-01-01 --to 2026-01-31 --group client --sub-group project --json`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runReport(flags)
 		},
@@ -253,64 +261,73 @@ func newReportCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&flags.billable, "billable", false, "billable time only")
 	cmd.Flags().Float64Var(&flags.rate, "rate", 0, "flat hourly rate, overrides configured rates")
 	cmd.Flags().IntVar(&flags.round, "round", 0, "round each entry to the nearest N minutes")
-	cmd.Flags().StringVar(&flags.format, "format", "table", "output: table, plain, json, csv, markdown")
+	cmd.Flags().StringVar(&flags.format, "format", "table", "output: table, plain, json, csv, markdown (--json is short for --format json)")
 	cmd.Flags().BoolVar(&flags.total, "total", false, "print only the total, no per-group rows")
-	cmd.Flags().BoolVar(&flags.noColor, "no-color", false, "disable colored output")
+	cmd.Flags().StringVar(&flags.timezone, "timezone", "", "IANA timezone for day boundaries (default from config, else this machine's)")
 
 	return cmd
 }
 
 func runReport(flags reportFlags) error {
 	if !contains(groupTypes, flags.group) {
-		return fmt.Errorf("--group must be one of: %s", strings.Join(groupTypes, ", "))
+		return usageErrorf("--group must be one of: %s", strings.Join(groupTypes, ", "))
 	}
 	if flags.subGroup != "" && !contains(groupTypes, flags.subGroup) {
-		return fmt.Errorf("--sub-group must be one of: %s", strings.Join(groupTypes, ", "))
+		return usageErrorf("--sub-group must be one of: %s", strings.Join(groupTypes, ", "))
+	}
+	if globals.json {
+		flags.format = "json"
+	}
+	switch flags.format {
+	case "table", "plain", "json", "csv", "markdown", "md":
+	default:
+		return usageErrorf("--format must be one of: table, plain, json, csv, markdown")
 	}
 
-	cfg, err := loadConfig()
+	s, err := newSession(flags.timezone)
 	if err != nil {
 		return err
 	}
-	if cfg.Token == "" {
-		return fmt.Errorf("no API token: run 'solidtime config init', or set SOLIDTIME_API_TOKEN")
-	}
-
-	start, end, err := resolveRange(flags, time.Now())
-	if err != nil {
-		return err
-	}
-
-	client := newClient(cfg.APIURL, cfg.Token)
-	orgID, err := resolveOrg(client, cfg.DefaultOrg)
-	if err != nil {
-		return err
-	}
-
-	agg, err := client.aggregate(orgID, aggregateParams(flags, start, end, cfg.Rounding))
+	start, end, err := resolveRange(flags, time.Now().In(s.cfg.Location))
 	if err != nil {
 		return err
 	}
 
-	names, err := lookupNames(client, orgID, flags.group)
+	params := aggregateParams(flags, start, end, s.cfg.Rounding, s.cfg.Location)
+	if err := s.scopeAggregate(params); err != nil {
+		return err
+	}
+	agg, err := s.client.aggregate(s.org, params)
+	if err != nil {
+		return err
+	}
+
+	names, err := lookupNames(s.client, s.org, flags.group)
 	if err != nil {
 		return err
 	}
 	subNames := nameMap{}
 	if flags.subGroup != "" {
-		if subNames, err = lookupNames(client, orgID, flags.subGroup); err != nil {
+		if subNames, err = lookupNames(s.client, s.org, flags.subGroup); err != nil {
 			return err
 		}
 	}
 
-	rows := buildRows(agg, names, subNames, flags.project, flags.rate, cfg)
+	rows := buildRows(agg, names, subNames, flags.project, flags.rate, s.cfg)
+	from, to := start.Format(time.DateOnly), end.Format(time.DateOnly)
 	if len(rows) == 0 {
-		fmt.Printf("No time entries between %s and %s.\n", start.Format(time.DateOnly), end.Format(time.DateOnly))
+		switch flags.format {
+		case "json":
+			return renderJSON(os.Stdout, []Row{}, from, to)
+		case "csv":
+			return renderCSV(os.Stdout, nil)
+		}
+		fmt.Fprintf(os.Stderr, "No time entries between %s and %s.\n", from, to)
 		return nil
 	}
 
 	showMoney := anyAmount(rows)
-	currency := currencySymbol(client, orgID, cfg.Currency, showMoney)
+	currency := currencySymbol(s.client, s.org, s.cfg.Currency, showMoney)
 
 	// --total collapses to a single summed row, so every format keeps working.
 	if flags.total {
@@ -319,22 +336,30 @@ func runReport(flags reportFlags) error {
 
 	switch flags.format {
 	case "json":
-		return renderJSON(os.Stdout, rows, start.Format(time.DateOnly), end.Format(time.DateOnly))
+		return renderJSON(os.Stdout, rows, from, to)
 	case "csv":
 		return renderCSV(os.Stdout, rows)
 	case "plain":
 		renderPlain(os.Stdout, rows, showMoney)
-		return nil
 	case "markdown", "md":
 		renderMarkdown(os.Stdout, rows, currency, showMoney)
-		return nil
-	case "table":
-		heading := fmt.Sprintf("%s .. %s", start.Format(time.DateOnly), end.Format(time.DateOnly))
-		renderTable(os.Stdout, rows, heading, currency, showMoney, useColor(flags.noColor))
-		return nil
 	default:
-		return fmt.Errorf("--format must be one of: table, plain, json, csv, markdown")
+		renderTable(os.Stdout, rows, from+" .. "+to, currency, showMoney, useColor())
 	}
+	return nil
+}
+
+// scopeAggregate limits an aggregate query to your own time when your role may
+// not read everyone's. Solidtime refuses the unscoped query for Employees.
+func (s *session) scopeAggregate(params url.Values) error {
+	membership, err := s.myMembership()
+	if err != nil {
+		return err
+	}
+	if !canViewAll(membership.Role) {
+		params.Set("member_id", membership.ID)
+	}
+	return nil
 }
 
 // currencySymbol prefers an explicit config override, otherwise asks the org.
