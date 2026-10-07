@@ -71,7 +71,7 @@ func newRootCmd() *cobra.Command {
 		}
 	}
 	add("timer", newStartCmd(), newStopCmd(), newToggleCmd(), newStatusCmd())
-	add("entries", newAddCmd(), newEntriesCmd(), newEditCmd())
+	add("entries", newAddCmd(), newEntriesCmd(), newEditCmd(), newDeleteCmd())
 	add("reports", report, newInvoiceCmd(), newSnapshotCmd())
 	add("setup", newOrgsCmd(), newProjectsCmd(), newConfigCmd(), newVersionCmd())
 	root.SetHelpCommandGroupID("setup")
