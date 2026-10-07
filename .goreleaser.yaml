@@ -14,7 +14,7 @@ builds:
     goos: [darwin, linux, windows]
     goarch: [amd64, arm64]
     ldflags:
-      - -s -w -X main.version={{ .Version }}
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .ShortCommit }} -X main.date={{ .Date }}
 
 universal_binaries:
   # One macOS binary for both Intel and Apple silicon, which is what the
@@ -64,7 +64,7 @@ homebrew_casks:
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
     homepage: https://github.com/zeriaxdev/solidtime-cli
-    description: Report tracked hours and billable totals from solidtime
+    description: Track time and report hours with solidtime from the terminal
     # No generate_completions_from_executable: Homebrew runs the binary inside a
     # sandbox that kills the unsigned build. Users run `solidtime completion zsh`
     # themselves, which the README documents.
