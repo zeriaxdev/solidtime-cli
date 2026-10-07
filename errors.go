@@ -66,11 +66,12 @@ func classify(err error) (int, string) {
 			return exitFailure, "api"
 		}
 	}
-	// Cobra reports unknown commands and bad flags as plain errors.
+	// Cobra reports unknown commands and flag-group violations as plain errors.
 	message := err.Error()
-	if strings.HasPrefix(message, "unknown command") || strings.HasPrefix(message, "unknown flag") ||
-		strings.HasPrefix(message, "unknown shorthand flag") {
-		return exitUsage, "usage"
+	for _, prefix := range []string{"unknown command", "unknown flag", "unknown shorthand flag", "if any flags in the group"} {
+		if strings.HasPrefix(message, prefix) {
+			return exitUsage, "usage"
+		}
 	}
 	return exitFailure, "error"
 }

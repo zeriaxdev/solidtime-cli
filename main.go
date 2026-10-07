@@ -60,6 +60,7 @@ func newRootCmd() *cobra.Command {
 
 	root.AddGroup(
 		&cobra.Group{ID: "timer", Title: "Timer:"},
+		&cobra.Group{ID: "entries", Title: "Time entries:"},
 		&cobra.Group{ID: "reports", Title: "Reports:"},
 		&cobra.Group{ID: "setup", Title: "Setup:"},
 	)
@@ -70,6 +71,7 @@ func newRootCmd() *cobra.Command {
 		}
 	}
 	add("timer", newStartCmd(), newStopCmd(), newToggleCmd(), newStatusCmd())
+	add("entries", newEntriesCmd())
 	add("reports", report, newInvoiceCmd(), newSnapshotCmd())
 	add("setup", newOrgsCmd(), newProjectsCmd(), newConfigCmd(), newVersionCmd())
 	root.SetHelpCommandGroupID("setup")
