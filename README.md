@@ -124,6 +124,17 @@ A filter that matches nothing exits 3 and changes nothing. If solidtime rejects 
 the command exits 1 and lists which were changed and which were not. Start and end times can only
 be edited one entry at a time; solidtime's bulk endpoint cannot change them.
 
+Export individual entries (including dates and descriptions) without a paid plan:
+
+```sh
+solidtime entries --from 2026-01-01 --to 2026-01-31 --project Website --format html > timesheet.html
+solidtime entries --from 2026-01-01 --to 2026-01-31 --project Website --format csv > timesheet.csv
+```
+
+Open the HTML file in a browser and print to PDF. Each row represents one entry, and running
+timers are excluded from the completed total. Exports use the selected timezone, are scoped to
+your own entries, and can be filtered with `--billable`.
+
 ### Reports and invoices
 
 ```sh
