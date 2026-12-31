@@ -86,6 +86,7 @@ func (s *session) findEntries(f entryFilter, requireExplicitRange bool) ([]TimeE
 func newEntriesCmd() *cobra.Command {
 	var filter entryFilter
 	var timezone string
+	var format string
 
 	cmd := &cobra.Command{
 		Use:   "entries",
@@ -96,9 +97,13 @@ func newEntriesCmd() *cobra.Command {
 			"is not an error.",
 		Example: `  solidtime entries
   solidtime entries --from 2026-01-01 --to 2026-01-31 --project Website
-  solidtime entries --from 2026-01-01 --to 2026-01-31 --no-billable --json | jq '.[].id'`,
+  solidtime entries --from 2026-01-01 --to 2026-01-31 --no-billable --json | jq '.[].id'
+  solidtime entries --from 2026-01-01 --to 2026-01-31 --project Website --format html > timesheet.html`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
+			if !contains([]string{"table", "html", "csv", "json"}, format) {
+				return usageErrorf("--format must be one of: table, html, csv, json")
+			}
 			s, err := newSession(timezone)
 			if err != nil {
 				return err
@@ -108,12 +113,15 @@ func newEntriesCmd() *cobra.Command {
 				return err
 			}
 
-			if globals.json {
+			if globals.json || format != "table" {
 				out := make([]EntryJSON, 0, len(entries))
 				for _, entry := range entries {
 					out = append(out, s.entryJSON(entry))
 				}
-				return printJSON(out)
+				if globals.json || format == "json" {
+					return printJSON(out)
+				}
+				return renderEntryExport(os.Stdout, out, s.cfg.Location, format, filter.from, filter.to)
 			}
 			if len(entries) == 0 {
 				fmt.Fprintln(os.Stderr, "No time entries match.")
@@ -123,6 +131,7 @@ func newEntriesCmd() *cobra.Command {
 		},
 	}
 	addFilterFlags(cmd, &filter, "list")
+	cmd.Flags().StringVar(&format, "format", "table", "output: table, json, csv, html (print-ready timesheet)")
 	cmd.Flags().StringVar(&timezone, "timezone", "", "IANA timezone for dates and display (default from config, else this machine's)")
 	return cmd
 }
